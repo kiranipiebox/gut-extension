@@ -13,7 +13,8 @@
 		"Other"
 	],
 	"activationEvents": [
-		"onLanguage:gdscript"
+		"onLanguage:gdscript",
+		"onStartupFinished"
 	],
 	"main": "./out/extension.js",
 	"contributes": {
