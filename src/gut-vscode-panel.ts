@@ -296,6 +296,12 @@ export class GutVSCodePanel {
 
     /**
      * Parses GUT output and marks each test item passed/failed.
+     *
+     * Strategy:
+     *  1. Strip ANSI escape codes so all pattern matching works on plain text.
+     *  2. Parse the "Run Summary" section to build a map of failed test names
+     *     and their failure messages (only failing tests appear there).
+     *  3. Walk the item tree with `markItem`, using the map to decide status.
      */
     private applyResults(
         item: vscode.TestItem,
@@ -304,25 +310,28 @@ export class GutVSCodePanel {
         stderr: string,
         specificMethod?: string,
     ) {
+        // eslint-disable-next-line no-control-regex
+        const plain = stdout.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
+
         const hasFailures =
-            stdout.includes("failing tests") ||
-            stdout.includes("[Failed]:") ||
-            /Failing Tests\s+[1-9]/.test(stdout);
+            plain.includes("failing tests") ||
+            plain.includes("[Failed]:") ||
+            /Failing Tests\s+[1-9]/.test(plain);
 
         const hasPasses =
-            stdout.includes("passed") ||
-            stdout.includes("[Passed]:") ||
-            /Passing Tests\s+[1-9]/.test(stdout);
+            plain.includes("passed") ||
+            plain.includes("[Passed]:") ||
+            /Passing Tests\s+[1-9]/.test(plain);
 
         const isCrash =
-            stdout.includes("File not found") ||
-            stdout.includes("SCRIPT ERROR:") ||
+            plain.includes("File not found") ||
+            plain.includes("SCRIPT ERROR:") ||
             (!hasFailures && !hasPasses);
 
         if (isCrash) {
             run.failed(
                 item,
-                new vscode.TestMessage(`Engine Error:\n${stdout}\n${stderr}`),
+                new vscode.TestMessage(`Engine Error:\n${plain}\n${stderr}`),
             );
             item.children.forEach((child) =>
                 run.failed(child, new vscode.TestMessage("Parent crashed")),
@@ -330,83 +339,106 @@ export class GutVSCodePanel {
             return;
         }
 
-        const updateItem = (it: vscode.TestItem, passed: boolean) => {
-            if (passed) {
-                run.passed(it);
-            } else {
-                // Try to find a more specific failure message
-                const failMsg = this.extractFailureMessage(it.label, stdout);
-                run.failed(it, new vscode.TestMessage(failMsg ?? "Test failed — see GUT Tests output panel."));
-            }
-
-            it.children.forEach((child) => {
-                if (specificMethod && child.label !== specificMethod) return;
-
-                if (!passed && stdout.includes(`- ${child.label}\n\t[Failed]:`)) {
-                    const failMsg = this.extractFailureMessage(child.label, stdout);
-                    run.failed(child, new vscode.TestMessage(failMsg ?? "Test failed."));
-                } else if (stdout.includes(`* ${child.label}`)) {
-                    run.passed(child);
-                } else {
-                    updateItem(child, passed);
-                }
-            });
-        };
+        // Build a map: test method name → failure details string.
+        // Only failing tests appear in the Run Summary, so anything absent passed.
+        const failedTests = this.parseFailedTests(plain);
 
         if (hasFailures) {
-            log.appendLine("❌ Failures detected.");
-            updateItem(item, false);
+            log.appendLine(`❌ Failures detected: ${[...failedTests.keys()].join(", ")}`);
         } else {
             log.appendLine("✅ All passed.");
-            updateItem(item, true);
         }
+
+        this.markItem(item, run, failedTests, specificMethod);
     }
 
     /**
-     * Tries to extract a human-readable failure block from GUT output for a
-     * given test method name.
+     * Parses the "Run Summary" section of ANSI-stripped GUT output and returns
+     * a map of { test_method_name → failure_message }.
      *
-     * GUT headless output typically looks like (one or more detail lines follow
-     * the test name):
+     * In the Run Summary, failing tests are listed as:
      *
      *   - test_fails
-     *       [Failed]: assert_eq
-     *         Expected :goodbye
-     *         Got      :hello
-     *         at: res://test/unit/test_spec.gd:15
+     *       [Failed]:  ["hello"] expected to equal ["goodbye"]:
+     *           at line 15
      *
-     * We capture everything from the first detail line up to (but not
-     * including) the next test entry or a blank section separator.
+     * Passing tests are NOT listed, so anything absent from the map passed.
      */
-    private extractFailureMessage(methodName: string, stdout: string): string | undefined {
-        // GUT output contains ANSI terminal escape codes — strip them first so
-        // our patterns can match plain text reliably.
-        // eslint-disable-next-line no-control-regex
-        const plain = stdout.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
+    private parseFailedTests(plain: string): Map<string, string> {
+        const result = new Map<string, string>();
 
-        // Locate the line that starts the block for this method.
-        // In the "Run Summary" section GUT marks each test with "- <name>".
-        const lines = plain.split(/\r?\n/);
-        const startIdx = lines.findIndex((l) =>
-            new RegExp(`^\\s*-\\s+${methodName}\\s*$`).test(l),
-        );
-        if (startIdx === -1) { return undefined; }
+        // Find the Run Summary section.
+        // We anchor on "= Run Summary" directly to avoid matching earlier
+        // sections (e.g. "= 5 Orphans") that can also contain "- test_name" lines.
+        const summaryMatch = /^=+ *\r?\n= Run Summary/m.exec(plain);
+        const section = summaryMatch ? plain.slice(summaryMatch.index) : plain;
 
-        // Collect subsequent indented / detail lines until we hit the next
-        // "- <something>" entry, a blank line that signals a new section, or EOF.
-        const detailLines: string[] = [];
-        for (let i = startIdx + 1; i < lines.length; i++) {
-            const line = lines[i];
-            // A new "- name" entry marks the end of this block
-            if (/^\s*-\s+\w/.test(line)) { break; }
-            // A completely blank line also ends the block
-            if (line.trim() === "" && detailLines.length > 0) { break; }
-            if (line.trim() !== "") {
-                detailLines.push(line.trim());
+        const lines = section.split(/\r?\n/);
+        let i = 0;
+        while (i < lines.length) {
+            // A failing test entry starts with "- <test_name>"
+            const testMatch = /^\s*-\s+(\w+)\s*$/.exec(lines[i]);
+            if (testMatch) {
+                const testName = testMatch[1];
+                const details: string[] = [];
+                i++;
+                // Collect indented detail lines that follow
+                while (i < lines.length) {
+                    if (/^\s*-\s+\w/.test(lines[i])) { break; }          // next test
+                    if (lines[i].trim() === "" && details.length > 0) { break; } // section end
+                    if (lines[i].trim() !== "") { details.push(lines[i].trim()); }
+                    i++;
+                }
+                result.set(testName, details.join("\n"));
+            } else {
+                i++;
             }
         }
 
-        return detailLines.length > 0 ? detailLines.join("\n") : undefined;
+        return result;
+    }
+
+    /**
+     * Recursively marks a test item (and its children) as passed or failed
+     * based on the `failedTests` map produced by `parseFailedTests`.
+     *
+     * - Leaf items (test methods): look up in the map directly.
+     * - Container items (files / inner classes): recurse, then mark failed if
+     *   any descendant failed.
+     */
+    private markItem(
+        item: vscode.TestItem,
+        run: vscode.TestRun,
+        failedTests: Map<string, string>,
+        specificMethod?: string,
+    ) {
+        if (item.children.size === 0) {
+            // Leaf — a test method
+            if (failedTests.has(item.label)) {
+                run.failed(item, new vscode.TestMessage(failedTests.get(item.label)!));
+            } else {
+                run.passed(item);
+            }
+            return;
+        }
+
+        // Container — recurse into children
+        let anyChildFailed = false;
+        item.children.forEach((child) => {
+            if (specificMethod && child.label !== specificMethod) { return; }
+            this.markItem(child, run, failedTests, specificMethod);
+            if (failedTests.has(child.label)) { anyChildFailed = true; }
+        });
+
+        if (anyChildFailed) {
+            // Summarise all failures for the container message
+            const summary = [...failedTests.entries()]
+                .map(([name, msg]) => `${name}:\n${msg}`)
+                .join("\n\n");
+            run.failed(item, new vscode.TestMessage(summary));
+        } else {
+            run.passed(item);
+        }
     }
 
     // -------------------------------------------------------------------------
