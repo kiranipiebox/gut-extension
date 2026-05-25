@@ -363,16 +363,50 @@ export class GutVSCodePanel {
     }
 
     /**
-     * Tries to extract a human-readable failure line from GUT output for a
+     * Tries to extract a human-readable failure block from GUT output for a
      * given test method name.
+     *
+     * GUT headless output typically looks like (one or more detail lines follow
+     * the test name):
+     *
+     *   - test_fails
+     *       [Failed]: assert_eq
+     *         Expected :goodbye
+     *         Got      :hello
+     *         at: res://test/unit/test_spec.gd:15
+     *
+     * We capture everything from the first detail line up to (but not
+     * including) the next test entry or a blank section separator.
      */
     private extractFailureMessage(methodName: string, stdout: string): string | undefined {
-        // GUT prints failures like:
-        //   - test_bar_two
-        //     [Failed]: assert_true(false) ...
-        const pattern = new RegExp(`- ${methodName}\\s*\\n\\s*\\[Failed\\]: (.+)`, "m");
-        const match = pattern.exec(stdout);
-        return match ? match[1].trim() : undefined;
+        // GUT output contains ANSI terminal escape codes — strip them first so
+        // our patterns can match plain text reliably.
+        // eslint-disable-next-line no-control-regex
+        const plain = stdout.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
+
+        // Locate the line that starts the block for this method.
+        // In the "Run Summary" section GUT marks each test with "- <name>".
+        const lines = plain.split(/\r?\n/);
+        const startIdx = lines.findIndex((l) =>
+            new RegExp(`^\\s*-\\s+${methodName}\\s*$`).test(l),
+        );
+        if (startIdx === -1) { return undefined; }
+
+        // Collect subsequent indented / detail lines until we hit the next
+        // "- <something>" entry, a blank line that signals a new section, or EOF.
+        const detailLines: string[] = [];
+        for (let i = startIdx + 1; i < lines.length; i++) {
+            const line = lines[i];
+            // A new "- name" entry marks the end of this block
+            if (/^\s*-\s+\w/.test(line)) { break; }
+            // A completely blank line also ends the block
+            if (line.trim() === "" && detailLines.length > 0) { break; }
+            if (line.trim() !== "") {
+                detailLines.push(line.trim());
+            }
+        }
+
+        return detailLines.length > 0 ? detailLines.join("\n") : undefined;
     }
 
     // -------------------------------------------------------------------------
